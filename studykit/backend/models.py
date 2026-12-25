@@ -2,6 +2,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal
 from uuid import UUID
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -313,7 +314,7 @@ class SessionStateDTO(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Tool schemas — unchanged
+# Tool schemas
 # ---------------------------------------------------------------------------
 
 QUESTION_GENERATION_TOOL = {
@@ -569,39 +570,107 @@ ANSWER_VALIDATION_TOOL = {
     },
 }
 
-IMAGE_FILTERING_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "filter_images",
-        "strict": True,
-        "description": "Semantically filter images based on their relation to a lecture PDF.",
-        "parameters": {
+
+def _image_decision_schema(image_ids: list[str]) -> dict[str, Any]:
+    return {
+        "type": "array",
+        "description": (
+            "Exactly one decision per supplied image. Keep an image only if it "
+            "contains academically meaningful visual content (diagram, graph, "
+            "mathematical figure, chart, technical illustration) that is NOT "
+            "already fully represented in the extracted text."
+        ),
+        "items": {
             "type": "object",
             "properties": {
-                "filtered_images": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "keep": {
-                                "type": "boolean",
-                                "description": (
-                                    "True if the image contains academically meaningful "
-                                    "content. False if it is decorative or irrelevant."
-                                ),
-                            },
-                            "description": {
-                                "type": ["string", "null"],
-                                "description": "Concise description of the academic content. Null if keep is false.",
-                            },
-                        },
-                        "required": ["keep", "description"],
-                        "additionalProperties": False,
-                    },
-                }
+                "image_id": {"type": "string", "enum": image_ids},
+                "keep": {
+                    "type": "boolean",
+                    "description": (
+                        "True if the image has meaningful content not already "
+                        "captured in the text. False if decorative, redundant, "
+                        "or irrelevant."
+                    ),
+                },
+                "description": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Concise description of the academic content, including "
+                        "labels or notation not in the text. Null if keep is false."
+                    ),
+                },
             },
-            "required": ["filtered_images"],
+            "required": ["image_id", "keep", "description", "topic_ids"],
             "additionalProperties": False,
         },
-    },
-}
+    }
+
+
+def build_plan_tool(include_images: bool, image_ids: list[str] | None = None) -> dict[str, Any]:
+    if include_images and not image_ids:
+        raise ValueError("include_images=True requires a non-empty image_ids list")
+
+    concept_props: dict[str, Any] = {
+        "concept_id": {"type": "string"},
+        "topic_id": {"type": "string"},
+        "statement": {"type": "string", "description": "A testable idea from the material."},
+        "difficulty": {"type": "string", "enum": ["easy", "medium", "hard"]},
+    }
+    if include_images:
+        concept_props["needs_image"] = {
+            "type": "boolean",
+            "description": (
+                "True only if a text description cannot adequately support "
+                "a question on this concept (e.g. exact values read off a graph)."
+            ),
+        }
+        concept_props["image_ids"] = {
+            "type": "array",
+            "items": {"type": "string", "enum": image_ids},
+            "description": "Kept images required for this concept. Empty if needs_image is false.",
+        }
+
+    props: dict[str, Any] = {
+        "topics": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "topic_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "key_concepts": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["topic_id", "title", "key_concepts"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+    # Order matters: images are decided after topics exist (so topic_ids can
+    # reference them) and before the concept inventory (so concepts can
+    # reference kept images).
+    if include_images:
+        props["image_decisions"] = _image_decision_schema(image_ids)
+
+    props["concept_inventory"] = {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": concept_props,
+            "required": list(concept_props),
+            "additionalProperties": False,
+        },
+    }
+
+    return {
+        "type": "function",
+        "name": "plan_study_material",
+        "strict": True,
+        "description": "Plan study material into topics and a testable concept inventory.",
+        "parameters": {
+            "type": "object",
+            "properties": props,
+            "required": list(props),  # strict mode: every key required
+            "additionalProperties": False,
+        },
+    }

@@ -17,8 +17,8 @@ from openai import AsyncOpenAI, BadRequestError
 from config import settings
 from models import (
     ANSWER_VALIDATION_TOOL,
-    IMAGE_FILTERING_TOOL,
     QUESTION_VALIDATION_TOOL,
+    build_plan_tool,
     AnswerValidationResult,
     GenerationResult,
     GenerationStatus,
@@ -211,11 +211,13 @@ class ImageFilter:
         logger.info(f"[image_filter] heuristic: {len(filtered)}/{len(images)} images passed")
         return filtered
 
-    async def semantic_filter(self, images: list[dict], markdown: str) -> tuple[list[dict], dict[str, str]]:
+    async def semantic_filter(self, markdown: str, include_filtering=False, images: list[dict]=None) -> tuple[list[dict], dict[str, str]]:
         if not images:
             return [], {}
 
         logger.info(f"[image_filter] semantic filtering {len(images)} images")
+        alias_to_img = {f"img_{i:03d}": img for i, img in enumerate(images)}
+        image_ids = list(alias_to_img)
         final_images: list[dict] = []
         descriptions: dict[str, str] = {}
         semaphore = asyncio.Semaphore(self.MAX_CONCURRENT)
@@ -226,6 +228,8 @@ class ImageFilter:
             b"\xff\xd8\xff": "image/jpeg",
             b"RIFF": "image/webp",
         }
+
+        IMAGE_FILTERING_TOOL = build_plan_tool(include_filtering, image_ids)
 
         SYSTEM_PROMPT = """You are a semantic image filtering tool. Your sole function is to 
 evaluate whether an image contains academically meaningful content that is not already 

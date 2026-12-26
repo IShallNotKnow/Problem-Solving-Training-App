@@ -1,10 +1,11 @@
 from datetime import datetime
 from enum import Enum
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from typing_extensions import TypedDict
 
 from response_helpers import _normalize_topic_key
 
@@ -24,6 +25,23 @@ class GenerationStatus(str, Enum):
     FAILED_VALIDATION = "failed_validation"
 
 
+class RubricPoint(TypedDict):
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    id: Annotated[str, Field(pattern=r"^R[1-5]$")]
+    misconception: Annotated[str, Field(pattern=r"\S")]
+    category: Literal["conceptual", "procedural", "execution", "omission"]
+    deduction: Annotated[int, Field(strict=True, ge=1, le=100)]
+
+
+Rubric = Annotated[list[RubricPoint], Field(min_length=2, max_length=5)]
+RUBRIC_DESCRIPTION = (
+    "MCQ: null. FRQ: 2-5 distinct, observable failure modes with unique IDs R1-R5. "
+    "Each deduction is an independent integer penalty from 1 to 100, not a credit weight. "
+    "The maximum loss per answer is 100. Do not normalize alternative penalties to sum to 100."
+)
+
+
 class Question(BaseModel):
     id: UUID | None = None  # internal db uuid, null when model-generated
     question_id: str  # model-generated, unique within study_set + generation_input
@@ -36,7 +54,8 @@ class Question(BaseModel):
     explanation: str
     choices: list[str] | None = None
     correct_choice_index: int | None = None
-    rubric_points: list[str] | None = None
+    # Previously stored questions can still contain a list of positive criteria.
+    rubric_points: Rubric | list[str] | None = None
     # position and scheduling state removed — now in session_questions and question_scheduling
 
     @property
@@ -57,6 +76,8 @@ class Question(BaseModel):
                     f"{self.question_id}: difficulty for topic '{topic}' must be between 300 and 3000"
                 )
         if self.question_type == "MCQ":
+            if self.rubric_points is not None:
+                raise ValueError(f"{self.question_id}: MCQ requires null rubric_points")
             if not self.choices or len(self.choices) < 3:
                 raise ValueError(f"{self.question_id}: MCQ requires >=3 choices")
             if self.correct_choice_index is None or not (
@@ -66,6 +87,16 @@ class Question(BaseModel):
         elif self.question_type == "FRQ":
             if not self.rubric_points:
                 raise ValueError(f"{self.question_id}: FRQ requires rubric_points")
+            ids = set()
+            errors = set()
+            for point in self.rubric_points:
+                if isinstance(point, str):
+                    continue
+                error = " ".join(point["misconception"].casefold().split())
+                if point["id"] in ids or error in errors:
+                    raise ValueError("Rubric IDs and failure modes must be distinct")
+                ids.add(point["id"])
+                errors.add(error)
             if self.choices:
                 raise ValueError(f"{self.question_id}: FRQ should not have choices")
         return self
@@ -78,8 +109,12 @@ class Question(BaseModel):
         return v
 
 
+class GeneratedQuestion(Question):
+    rubric_points: Rubric | None = Field(description=RUBRIC_DESCRIPTION)
+
+
 class QuestionBatch(BaseModel):
-    questions: list[Question]
+    questions: list[GeneratedQuestion]
 
 
 class SessionQuestion(BaseModel):
@@ -130,6 +165,7 @@ class TopicUpdate(BaseModel):
 
 class QuestionResult(BaseModel):
     question_id: str
+    question_type: Literal["MCQ", "FRQ"] | None = Field(default=None, exclude=True)
     score: float
     correct: bool
     feedback: str
@@ -314,7 +350,7 @@ class SessionStateDTO(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Tool schemas — unchanged
+# Tool schemas
 # ---------------------------------------------------------------------------
 
 QUESTION_GENERATION_TOOL = {
@@ -380,17 +416,16 @@ QUESTION_GENERATION_TOOL = {
                                 "description": (
                                     "ALWAYS required — never omit this field. "
                                     "MCQ: copy the exact text of the correct choice from `choices` verbatim. "
-                                    "FRQ: write a complete model answer that fully satisfies all rubric_points. "
+                                    "FRQ: give a complete solution triggering no deductions. "
                                     "Use GitHub-flavoured markdown. Bold key terms, use code blocks for identifiers, LaTeX for equations."
                                 ),
                             },
                             "rubric_points": {
                                 "type": ["array", "null"],
-                                "items": {"type": "string"},
-                                "description": (
-                                    "FRQ only. 2-5 discrete, checkable points "
-                                    "a correct answer must hit. Null for MCQ."
-                                ),
+                                "minItems": 2,
+                                "maxItems": 5,
+                                "items": TypeAdapter(RubricPoint).json_schema(),
+                                "description": RUBRIC_DESCRIPTION,
                             },
                             "explanation": {
                                 "type": "string",
@@ -468,107 +503,46 @@ QUESTION_VALIDATION_TOOL = {
     },
 }
 
-ANSWER_VALIDATION_TOOL = {
-    "type": "function",
-    "function": {
+
+class FindingEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    evidence: str = Field(min_length=1)
+    topics: list[str] = Field(min_length=1)
+
+
+class RubricFinding(FindingEvidence):
+    rubric_id: str
+
+
+class OtherFinding(FindingEvidence):
+    error: str = Field(min_length=1, description="Specific independent error not covered by any rubric ID.")
+    severity: Literal["minor", "moderate", "major"]
+
+
+class RubricJudgment(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    classification: Literal["gradable", "incorrect"]
+    findings: list[RubricFinding]
+    other_findings: list[OtherFinding]
+    feedback: str = Field(min_length=1)
+
+
+def build_answer_validation_tool(rubric_ids: list[str], topics: list[str]) -> dict:
+    schema = RubricJudgment.model_json_schema()
+    fields = schema["$defs"]["RubricFinding"]["properties"]
+    fields["rubric_id"]["enum"] = rubric_ids
+    for name in ("RubricFinding", "OtherFinding"):
+        schema["$defs"][name]["properties"]["topics"]["items"]["enum"] = topics
+    schema["properties"]["findings"]["maxItems"] = len(rubric_ids)
+    return {
+        "type": "function",
         "name": "submit_grading",
         "strict": True,
-        "description": "Submit graded results for each student response.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "results": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "question_id": {"type": "string"},
-                            "score": {
-                                "type": "number",
-                                "minimum": 0.0,
-                                "maximum": 1.0,
-                                "description": (
-                                    "0.0 (fully wrong) to 1.0 (fully correct). "
-                                    "Use partial credit for FRQs."
-                                ),
-                            },
-                            "correct": {
-                                "type": "boolean",
-                                "description": "True only if score >= 0.85",
-                            },
-                            "feedback": {
-                                "type": "string",
-                                "description": "1-3 sentences specific to what the student wrote. "
-                                "Detailed feedback using GitHub-flavoured markdown. Bold key terms, "
-                                "use code blocks for identifiers, LaTeX for equations.",
-                            },
-                            "misconception": {
-                                "type": ["string", "null"],
-                                "description": "Short tag for a recurring error type if present, else null.",
-                            },
-                            "topic_results": {
-                                "type": "array",
-                                "minItems": 1,
-                                "description": (
-                                    "Per-topic breakdown. One entry per topic in "
-                                    "topic_difficulties. Required for all questions."
-                                ),
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "topic": {
-                                            "type": "string",
-                                            "description": (
-                                                "Copy this value exactly as it appears in the "
-                                                "topic_difficulties keys of the grading_data — "
-                                                "do not rephrase, translate, or alter punctuation."
-                                            ),
-                                        },
-                                        "score": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                                        "correct": {"type": "boolean"},
-                                        "confidence": {
-                                            "type": "number",
-                                            "minimum": 0.0,
-                                            "maximum": 1.0,
-                                        },
-                                        "adaptation_signal": {
-                                            "type": "number",
-                                            "minimum": -1.0,
-                                            "maximum": 1.0,
-                                        },
-                                        "misconception": {"type": ["string", "null"]},
-                                        "feedback": {"type": "string"},
-                                    },
-                                    "required": [
-                                        "topic",
-                                        "score",
-                                        "correct",
-                                        "confidence",
-                                        "adaptation_signal",
-                                        "misconception",
-                                        "feedback",
-                                    ],
-                                    "additionalProperties": False,
-                                },
-                            },
-                        },
-                        "required": [
-                            "question_id",
-                            "score",
-                            "correct",
-                            "feedback",
-                            "misconception",
-                            "topic_results",
-                        ],
-                        "additionalProperties": False,
-                    },
-                }
-            },
-            "required": ["results"],
-            "additionalProperties": False,
-        },
-    },
-}
+        "description": "Match rubric IDs first. Report only independent uncovered errors separately. Never assign points.",
+        "parameters": schema,
+    }
 
 
 IMAGE_BATCH_SIZE = 4

@@ -1,116 +1,112 @@
+from __future__ import annotations
+
+import logging
 import math
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING
+from uuid import UUID
 
-# Default FSRS5 weights
-W = [
-    0.4072,
-    1.1829,
-    3.1262,
-    15.4722,
-    7.2102,
-    0.5316,
-    1.0651,
-    0.0589,
-    0.3142,
-    0.1544,
-    1.0070,
-    1.9395,
-    0.1100,
-    0.2900,
-    2.2700,
-    0.0000,
-    2.9898,
-    0.5100,
-    0.3434,
-    1.3110,
-    0.2191,
-    0.1009,
-]
+from fsrs import Card, Rating, Scheduler, State
 
-TARGET_RETENTION = 0.9
+if TYPE_CHECKING:
+    from models import Question, QuestionResult, QuestionScheduling, SessionState
+    from session_store import SessionStore
+
+logger = logging.getLogger(__name__)
 
 
-def clamp(val):
-    return max(1.0, min(10.0, val))
+@dataclass(frozen=True)
+class QuestionSchedule:
+    reviews: tuple[Question, ...] = ()
+
+    @classmethod
+    async def build(
+        cls, store: SessionStore, state: SessionState, profile: dict | None, user_id: UUID
+    ) -> QuestionSchedule:
+        if state.study_set_id is None:
+            raise ValueError("Cannot schedule questions without a study set")
+        candidates = await store.select_questions_for_resurfacing(
+            user_id=user_id,
+            study_set_id=state.study_set_id,
+            new_topics=set((profile or {}).get("topic_elos", {})),
+            state=state,
+            target=3,
+        )
+        # Answers use public IDs, while persisted session positions use UUIDs.
+        reviews: dict[str, Question] = {}
+        for candidate in candidates:
+            if candidate.id is None:
+                logger.warning("Skipping review without UUID: %s", candidate.question_id)
+                continue
+            reviews.setdefault(candidate.question_id, candidate)
+        return cls(tuple(reviews.values()))
+
+    @property
+    def generation_targets(self) -> tuple[int, int]:
+        mcq = sum(q.question_type == "MCQ" for q in self.reviews)
+        frq = sum(q.question_type == "FRQ" for q in self.reviews)
+        return 10 - mcq, 10 - frq
+
+    def interleave(
+        self, question_ids: list[UUID], questions: list[Question]
+    ) -> list[tuple[UUID, Question]]:
+        ordered = list(zip(question_ids, questions, strict=True))
+        # Use the actual approved count, including when validation fell short.
+        total = len(ordered) + len(self.reviews)
+        for i, review in enumerate(self.reviews, start=1):
+            if review.id is None:
+                raise ValueError(f"Review {review.question_id} has no UUID")
+            position = i * total // (len(self.reviews) + 1)
+            ordered.insert(position, (review.id, review))
+        return ordered
 
 
-def retrievability(days_since_attempt: float, stability: float) -> float:
-    return (1 + (19 / 9) * (days_since_attempt / stability)) ** -1
+# Sessions do not run timed learning steps. Every persisted card is in Review.
+FSRS = Scheduler(
+    desired_retention=0.9, learning_steps=(), relearning_steps=(), enable_fuzzing=False
+)
 
 
-def score_to_fsrs_rating(score: float) -> int:
+def answer_rating(result: QuestionResult) -> Rating:
+    if result.question_type == "MCQ":
+        return Rating.Good if result.correct else Rating.Again
+    score = result.score
     if score < 0.4:
-        return 1  # Again
+        return Rating.Again
     if score < 0.7:
-        return 2  # Hard
+        return Rating.Hard
     if score < 0.9:
-        return 3  # Good
-    return 4  # Easy
+        return Rating.Good
+    return Rating.Easy
 
 
-def initial_stability(rating: int) -> float:
-    # rating 1=Again, 2=Hard, 3=Good, 4=Easy
-    return W[rating - 1]  # W[0] through W[3]
+def restore_card(question_id: UUID, scheduling: QuestionScheduling | None) -> Card:
+    if not scheduling or scheduling.times_seen == 0:
+        return Card(card_id=question_id.int)
+    if (
+        not math.isfinite(scheduling.stability)
+        or scheduling.stability <= 0
+        or not 1 <= scheduling.difficulty <= 10
+        or scheduling.last_attempted_at is None
+        or scheduling.last_attempted_at.utcoffset() is None
+    ):
+        logger.warning("Restarting invalid legacy schedule for question %s", question_id)
+        return Card(card_id=question_id.int)
+    return Card(
+        card_id=question_id.int,
+        state=State.Review,
+        stability=scheduling.stability,
+        difficulty=scheduling.difficulty,
+        last_review=scheduling.last_attempted_at,
+        due=scheduling.due_at,
+    )
 
 
-def initial_difficulty(rating: int) -> float:
-    # W[4]=7.21, W[5]=0.53
-    # Again: 7.21 + 1.06 = 8.27  (hard card)
-    # Hard:  7.21 + 0.53 = 7.74
-    # Good:  7.21          = 7.21  (average)
-    # Easy:  7.21 - 0.53  = 6.68  (easy card)
-    difficulty_init = W[4] - (rating - 3) * W[5]
-    return clamp(difficulty_init)
-
-
-def next_interval(stability: float) -> float:
-    return (9 / 19) * stability * (TARGET_RETENTION**-1 - 1)
-
-
-def difficulty_update(difficulty: float, rating: int) -> float:
-    delta_d = -W[6] * (rating - 3)
-    new_d = difficulty + delta_d
-    new_d = W[7] * initial_difficulty(3) + (1 - W[7]) * new_d
-    return clamp(new_d)
-
-
-def update_stability(stability: float, difficulty: float, r: float, rating: int) -> float:
-    if rating == 1:
-        s_f = (
-            W[11]
-            * (difficulty ** -W[12])
-            * ((stability + 1) ** W[13] - 1)
-            * math.exp(W[14] * (1 - r))
-        )
-        return min(s_f, stability)
-    else:
-        modifier = W[15] if rating == 2 else (W[16] if rating == 4 else 1.0)
-        factor = 1 + math.exp(W[8]) * (11 - difficulty) * (stability ** -W[9]) * (
-            math.exp(W[10] * (1 - r)) - 1
-        )
-        return stability * factor * modifier
-
-
-def update_stability_short_term(stability: float, rating: int) -> float:
-    new_stability = stability * math.exp(W[17] * (rating - 3 + W[18]))
-    if rating >= 2:
-        return max(new_stability, stability)
-    return new_stability
-
-
-def fsrs_update(
-    stability: float,
-    difficulty: float,
-    days_since_attempt: float,
-    rating: int,
-) -> tuple[float, float, float]:
-
-    new_difficulty = difficulty_update(difficulty, rating)
-    r = retrievability(days_since_attempt, stability)
-
-    if days_since_attempt < 1:
-        new_stability = update_stability_short_term(stability, rating)
-    else:
-        new_stability = update_stability(stability, new_difficulty, r, rating)
-
-    interval = next_interval(new_stability)
-    return new_stability, new_difficulty, interval
+def review_question(
+    question_id: UUID, scheduling: QuestionScheduling | None, result: QuestionResult, now: datetime
+) -> Card:
+    card, _ = FSRS.review_card(
+        restore_card(question_id, scheduling), answer_rating(result), review_datetime=now
+    )
+    return card

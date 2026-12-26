@@ -10,6 +10,7 @@ from config import settings
 from exceptions import DatabaseError, SessionNotFoundError
 from models import GenerationResult, Question, QuestionDTO
 from processing import QuestionGenerator
+from scheduler import QuestionSchedule
 from session_store import SessionStore
 from storage import StorageManager
 from supabase import AsyncClient, AsyncClientOptions, acreate_client
@@ -96,6 +97,8 @@ async def generate_questions_task(ctx, session_id: str, job: dict):
 
         await valkey.set(f"job_status:{session_id}", "in_progress", ex=600)
 
+        schedule = await QuestionSchedule.build(session_store, state, profile, UUID(user_id))
+
         result = None
         try:
             async for item in question_generator.generate_questions(
@@ -105,6 +108,7 @@ async def generate_questions_task(ctx, session_id: str, job: dict):
                 state.study_set_id,
                 profile,
                 recent_misconceptions=recent_misconceptions,
+                schedule=schedule,
             ):
                 logger.info(
                     "[worker] generator yielded type=%s value=%r",
@@ -141,16 +145,6 @@ async def generate_questions_task(ctx, session_id: str, job: dict):
         if not result.questions:
             raise ValueError("No questions could be generated from this content")
 
-        # Derive topics from generated questions for resurfacing relevance
-        new_topics = {topic for q in result.questions for topic in q.topic_difficulties.keys()}
-
-        resurfaced_questions = await session_store.select_questions_for_resurfacing(
-            study_set_id=state.study_set_id,
-            new_topics=new_topics,
-            state=state,
-            target=3,
-        )
-
         # Upsert new questions to pool, get back internal UUIDs in order
         question_uuids = await session_store.upsert_questions_to_study_set(
             study_set_id=state.study_set_id,
@@ -158,14 +152,12 @@ async def generate_questions_task(ctx, session_id: str, job: dict):
             questions=result.questions,
         )
 
-        resurfaced_ids = {q.id for q in resurfaced_questions if q.id is not None}
-        # Resurfaced first so user reviews fading knowledge before new material
-        all_uuids = [q.id for q in resurfaced_questions if q.id is not None] + question_uuids
+        ordered = schedule.interleave(question_uuids, result.questions)
 
         await session_store.populate_session_questions(
             session_id=ss_id,
-            question_uuids=all_uuids,
-            resurfaced_ids=resurfaced_ids,
+            question_uuids=[qid for qid, _ in ordered],
+            resurfaced_ids={q.id for q in schedule.reviews if q.id is not None},
         )
 
         # Link session to study set, reset position, mark generation complete
@@ -180,18 +172,17 @@ async def generate_questions_task(ctx, session_id: str, job: dict):
 
         await valkey.set(f"job_status:{session_id}", result.status.value, ex=3600)
 
-        all_questions = resurfaced_questions + result.questions
         logger.info(
             f"[worker] generate complete for session {ss_id}: "
-            f"{len(result.questions)} new + {len(resurfaced_questions)} resurfaced, "
+            f"{len(result.questions)} new + {len(schedule.reviews)} resurfaced, "
             f"status={result.status}"
         )
 
         return {
             "status": result.status.value,
             "questions": [
-                QuestionDTO.model_validate(q, from_attributes=True).model_dump()
-                for q in all_questions
+                QuestionDTO.model_validate(q, from_attributes=True).model_dump() | {"position": i}
+                for i, (_, q) in enumerate(ordered)
             ],
             "validation": [v.model_dump() for v in result.validation],
             "message": result.message,
